@@ -1,0 +1,50 @@
+---
+# Обязательные переменные проверяются до установки: падение на отсутствующем
+# значении позже выглядит как ошибка установщика, а не конфигурации.
+- name: "Assert k3s_mode is set"
+  ansible.builtin.assert:
+    that:
+      - k3s_mode | default('', true) in ["server", "agent"]
+    fail_msg: >-
+      Задайте k3s_mode со значением server или agent в
+      inventory/group_vars/all/vars.yml или в плейбуке.
+    quiet: true
+
+- name: "Assert k3s_version is set"
+  ansible.builtin.assert:
+    that:
+      - k3s_version | default('', true) is match('^v\d+\.\d+\.\d+\+k3s\d+$')
+    fail_msg: >-
+      Задайте k3s_version в формате vX.Y.Z+k3sN (например, v1.37.2+k3s1) в
+      inventory/group_vars/all/vars.yml или в плейбуке.
+    quiet: true
+
+- name: "Assert k3s_token for agent mode"
+  ansible.builtin.assert:
+    that:
+      - k3s_token | default('', true) | length >= 32
+    fail_msg: >-
+      Задайте k3s_token не короче 32 символов в
+      inventory/group_vars/all/k3s/vault.yml (временно — tmp_vault.yml),
+      см. rules/secrets.md.
+    quiet: true
+  when: k3s_mode == "agent"
+
+- name: "Assert k3s_url for agent mode"
+  ansible.builtin.assert:
+    that:
+      - k3s_url | default('', true) is match('^https?://')
+    fail_msg: >-
+      Задайте k3s_url вида https://<server>:6443 в
+      inventory/group_vars/all/vars.yml или в плейбуке.
+    quiet: true
+  when: k3s_mode == "agent"
+
+# Стадии роли: каждая — отдельный файл, имя файла совпадает со стадией.
+- name: "Install"
+  ansible.builtin.import_tasks: install.yml
+  tags: install
+
+- name: "Configure"
+  ansible.builtin.import_tasks: config.yml
+  tags: config

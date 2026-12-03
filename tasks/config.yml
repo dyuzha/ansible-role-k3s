@@ -1,0 +1,21 @@
+---
+- name: "config | Create k3s config directory"
+  ansible.builtin.file:
+    path: /etc/rancher/k3s
+    state: directory
+    mode: "0755"
+  become: true
+
+# Первая установка стартует сервис до появления config.yaml, поэтому шаблон
+# всегда завершается notify: рестарт подхватит tls-san и лейблы.
+- name: "config | Render k3s config"
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: /etc/rancher/k3s/config.yaml
+    owner: root
+    group: root
+    # В серверном конфиге секрета нет: токен server передаётся установщику.
+    # Конфиг agent содержит токен кластера, поэтому доступен только root.
+    mode: "{{ '0600' if k3s_mode == 'agent' else '0644' }}"
+  become: true
+  notify: "{{ 'Restart k3s agent service' if k3s_mode == 'agent' else 'Restart k3s service' }}"

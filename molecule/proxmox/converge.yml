@@ -1,0 +1,43 @@
+---
+# Применение тестируемой роли к трём узлам. Роль берётся из рабочей копии этого
+# репозитория (путь вычисляется от MOLECULE_SCENARIO_DIRECTORY), а не из
+# Galaxy-копии.
+#
+# Server применяется первым: agent-ы подключаются к уже поднятому API-серверу.
+# Версия, токен и метки приходят из group_vars сценария (molecule.yml).
+- name: Converge server
+  hosts: k3s_server
+  become: true
+  vars:
+    k3s_role_path: "{{ (lookup('env', 'MOLECULE_SCENARIO_DIRECTORY') ~ '/../..') | realpath }}"
+    # Внутренний адрес server на vmbr0: доступен агентам и управляющей машине.
+    k3s_server_address: "{{ hostvars[groups['k3s_server'][0]].ansible_host }}"
+  tasks:
+    - name: Apply the role under test on the server
+      ansible.builtin.include_role:
+        name: "{{ k3s_role_path }}"
+      vars:
+        k3s_mode: server
+        k3s_version: "{{ k3s_test_version }}"
+        k3s_token: "{{ k3s_test_token }}"
+        k3s_tls_san:
+          - "{{ k3s_server_address }}"
+        k3s_node_labels:
+          - "node-role=control-plane"
+
+- name: Converge agents
+  hosts: k3s_agents
+  become: true
+  vars:
+    k3s_role_path: "{{ (lookup('env', 'MOLECULE_SCENARIO_DIRECTORY') ~ '/../..') | realpath }}"
+    k3s_server_url: "https://{{ hostvars[groups['k3s_server'][0]].ansible_host }}:6443"
+  tasks:
+    - name: Apply the role under test on the agents
+      ansible.builtin.include_role:
+        name: "{{ k3s_role_path }}"
+      vars:
+        k3s_mode: agent
+        k3s_version: "{{ k3s_test_version }}"
+        k3s_token: "{{ k3s_test_token }}"
+        k3s_url: "{{ k3s_server_url }}"
+        k3s_node_labels: "{{ k3s_test_node_labels }}"

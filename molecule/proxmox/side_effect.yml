@@ -1,0 +1,28 @@
+---
+# Side effect: удаляем отрендеренный конфиг на server. Второй converge должен
+# восстановить файл, а verify — проверить, что конфиг снова на месте и кластер
+# из трёх узлов работает. Остановку сервиса сценарий не использует: состоянием
+# k3s управляет установщик, а не роль.
+- name: Side effect
+  hosts: k3s_server
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Remove rendered k3s config from the server
+      ansible.builtin.file:
+        path: /etc/rancher/k3s/config.yaml
+        state: absent
+
+    - name: Check that the config is gone after the side effect
+      ansible.builtin.stat:
+        path: /etc/rancher/k3s/config.yaml
+      register: k3s_side_effect_config
+
+    - name: Assert that the side effect really removed the config
+      ansible.builtin.assert:
+        that:
+          - not k3s_side_effect_config.stat.exists
+        fail_msg: >-
+          После side effect файл /etc/rancher/k3s/config.yaml всё ещё на месте.
+          Side effect не сработал, восстановление проверять бессмысленно.
+        quiet: true

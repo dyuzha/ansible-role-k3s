@@ -1,0 +1,86 @@
+---
+# Molecule-сценарий proxmox: три узла k3s (server и два agent) на настоящих VM
+# в Proxmox VE.
+#
+# Разделение ответственности:
+#   OpenTofu (molecule/proxmox/tofu) — жизненный цикл трёх VM: clone/start/destroy;
+#   Molecule                         — тестовый жизненный цикл роли;
+#   Ansible                          — содержимое VM.
+#
+# Драйвер `default` — это delegated-драйвер Molecule: VM создаёт OpenTofu,
+# Molecule только подключается к уже созданным хостам. Имя `delegated` в
+# molecule 26.11 не загружается (плагин регистрируется как `default`),
+# подробности в README сценария.
+
+driver:
+  name: default
+  options:
+    managed: true
+
+platforms:
+  - name: server
+    groups:
+      - k3s_test
+      - k3s_server
+  - name: agent-1
+    groups:
+      - k3s_test
+      - k3s_agents
+  - name: agent-2
+    groups:
+      - k3s_test
+      - k3s_agents
+
+# Зависимости роли: только коллекции. Роль подключается из этого репозитория,
+# а не из Galaxy, поэтому в requirements.yml нет списка ролей.
+dependency:
+  name: galaxy
+  options:
+    requirements-file: requirements.yml
+
+provisioner:
+  name: ansible
+  inventory:
+    # Единый источник значений для converge и verify: версия, токен и метки.
+    group_vars:
+      k3s_test:
+        ansible_remote_tmp: /var/tmp
+        k3s_test_version: v1.37.2+k3s1
+        # Тестовый placeholder, не реальный секрет: подходит по минимальной
+        # длине и одинаков на server и agent внутри одного прогона.
+        k3s_test_token: k3s-molecule-test-token-not-a-real-secret-0000
+        # Резолверы для тестовых VM: DNS шаблона 9002 (ISP) не отвечает,
+        # из-за чего установщик k3s не может скачать get.k3s.io.
+        k3s_test_dns:
+          - 208.67.222.222
+          - 208.67.220.220
+        k3s_test_node_labels:
+          - "molecule=true"
+  playbooks:
+    create: create.yml
+    prepare: prepare.yml
+    converge: converge.yml
+    side_effect: side_effect.yml
+    verify: verify.yml
+    cleanup: cleanup.yml
+    destroy: destroy.yml
+
+verifier:
+  name: ansible
+
+scenario:
+  name: proxmox
+  test_sequence:
+    - dependency
+    - cleanup
+    - destroy
+    - syntax
+    - create
+    - prepare
+    - converge
+    - idempotence
+    - side_effect
+    - converge
+    - verify
+    - cleanup
+    - destroy

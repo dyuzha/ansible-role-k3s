@@ -1,0 +1,21 @@
+# Локальные окружения и кэши
+.venv/
+.ansible/
+__pycache__/
+*.pyc
+
+# Molecule: временные артефакты
+molecule/**/.pytest_cache/
+molecule/**/__pycache__/
+
+# Секреты
+*secret*.yml
+*secret*.yaml
+*.env
+vault-pass*
+.vault_pass
+
+# OS & редакторы
+.DS_Store
+*.swp
+*~

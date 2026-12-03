@@ -1,0 +1,25 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+{% if k3s_mode == "server" %}
+write-kubeconfig-mode: "0644"
+{% if k3s_tls_san | length > 0 %}
+tls-san:
+{% for san in k3s_tls_san %}
+  - "{{ san }}"
+{% endfor %}
+{% endif %}
+{% if k3s_disable | length > 0 %}
+disable:
+{% for item in k3s_disable %}
+  - "{{ item }}"
+{% endfor %}
+{% endif %}
+{% else %}
+server: "{{ k3s_url }}"
+token: "{{ k3s_token }}"
+{% endif %}
+{% if k3s_node_labels | length > 0 %}
+node-label:
+{% for label in k3s_node_labels %}
+  - "{{ label }}"
+{% endfor %}
+{% endif %}

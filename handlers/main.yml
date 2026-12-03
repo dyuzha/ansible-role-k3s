@@ -1,0 +1,13 @@
+---
+# Имена служб k3s и k3s-agent заданы установщиком get.k3s.io.
+- name: "Restart k3s service"
+  ansible.builtin.systemd:
+    name: k3s
+    state: restarted
+  become: true
+
+- name: "Restart k3s agent service"
+  ansible.builtin.systemd:
+    name: k3s-agent
+    state: restarted
+  become: true

@@ -1,0 +1,65 @@
+---
+- name: "install | Get installed k3s version"
+  ansible.builtin.command:
+    cmd: k3s --version
+  register: __k3s_installed
+  changed_when: false
+  failed_when: false
+  become: true
+
+# Версия проверяется до загрузки, чтобы прогон на актуальном кластере
+# не качал install-скрипт заново.
+- name: "install | Download k3s installer"
+  ansible.builtin.get_url:
+    url: https://get.k3s.io
+    dest: /tmp/install-k3s.sh
+    mode: "0755"
+  become: true
+  when: __k3s_installed.rc != 0 or k3s_version not in __k3s_installed.stdout
+
+# k3s ставится официальным скриптом get.k3s.io: это же штатный путь апгрейда,
+# повторный запуск с той же версией ничего не меняет.
+- name: "install | Install or upgrade k3s server"
+  ansible.builtin.command:
+    cmd: /tmp/install-k3s.sh
+  environment:
+    INSTALL_K3S_VERSION: "{{ k3s_version }}"
+  changed_when: __k3s_installed.rc != 0 or k3s_version not in __k3s_installed.stdout
+  become: true
+  when:
+    - k3s_mode == "server"
+    - k3s_token is not defined
+    - __k3s_installed.rc != 0 or k3s_version not in __k3s_installed.stdout
+
+# Токен server передаётся установщику на первом старте: k3s шифрует им
+# bootstrap-данные кластера, и задать его позже через config.yaml нельзя —
+# рестарт падает с «bootstrap data already found and encrypted with different token».
+# Поэтому INSTALL_K3S_EXEC попадает в ExecStart юнита при установке, а не в конфиг.
+- name: "install | Install or upgrade k3s server with fixed token"
+  ansible.builtin.command:
+    cmd: /tmp/install-k3s.sh
+  environment:
+    INSTALL_K3S_VERSION: "{{ k3s_version }}"
+    INSTALL_K3S_EXEC: "server --token {{ k3s_token }}"
+  no_log: true
+  changed_when: __k3s_installed.rc != 0 or k3s_version not in __k3s_installed.stdout
+  become: true
+  when:
+    - k3s_mode == "server"
+    - k3s_token is defined
+    - __k3s_installed.rc != 0 or k3s_version not in __k3s_installed.stdout
+
+- name: "install | Install or upgrade k3s agent"
+  ansible.builtin.command:
+    cmd: /tmp/install-k3s.sh
+  environment:
+    INSTALL_K3S_VERSION: "{{ k3s_version }}"
+    INSTALL_K3S_EXEC: agent
+    K3S_URL: "{{ k3s_url }}"
+    K3S_TOKEN: "{{ k3s_token }}"
+  no_log: true
+  changed_when: __k3s_installed.rc != 0 or k3s_version not in __k3s_installed.stdout
+  become: true
+  when:
+    - k3s_mode == "agent"
+    - __k3s_installed.rc != 0 or k3s_version not in __k3s_installed.stdout

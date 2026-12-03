@@ -1,0 +1,220 @@
+---
+# Проверки фактического состояния кластера после применения роли.
+# Сценарий доказывает join агентов: у server запрашивается список узлов,
+# и все три узла должны быть Ready.
+- name: Verify agents
+  hosts: k3s_agents
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Assert k3s-agent service is enabled and running
+      ansible.builtin.assert:
+        that:
+          - "'k3s-agent.service' in ansible_facts.services"
+          - ansible_facts.services['k3s-agent.service'].status == 'enabled'
+          - ansible_facts.services['k3s-agent.service'].state == 'running'
+        fail_msg: >-
+          k3s-agent.service не найден, не включён или не запущен:
+          {{ ansible_facts.services['k3s-agent.service'] | default('unit not found') }}
+        quiet: true
+
+    - name: Check that the k3s agent process is running
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/pgrep
+          - -x
+          # k3s в режиме agent ставит process title k3s-agent, поэтому comm-имя
+          # процесса — k3s-agent, а не k3s.
+          - k3s-agent
+      register: k3s_verify_agent_process
+      changed_when: false
+      failed_when: false
+
+    - name: Assert the k3s agent process is running
+      ansible.builtin.assert:
+        that:
+          - k3s_verify_agent_process.rc == 0
+        fail_msg: Процесс k3s-agent не запущен на agent-узле.
+        quiet: true
+
+    - name: Read k3s agent config
+      ansible.builtin.slurp:
+        src: /etc/rancher/k3s/config.yaml
+      register: k3s_verify_agent_config
+      no_log: true
+
+    - name: Stat k3s agent config
+      ansible.builtin.stat:
+        path: /etc/rancher/k3s/config.yaml
+      register: k3s_verify_agent_config_stat
+
+    - name: Assert k3s agent config has restricted permissions
+      ansible.builtin.assert:
+        that:
+          - k3s_verify_agent_config_stat.stat.mode == '0600'
+        fail_msg: >-
+          Конфиг агента должен быть доступен только root (0600), получено
+          {{ k3s_verify_agent_config_stat.stat.mode }}.
+        quiet: true
+
+    - name: Assert k3s agent config points to the server
+      ansible.builtin.assert:
+        that:
+          - "'server: \"https://' ~ hostvars[groups['k3s_server'][0]].ansible_host ~ ':6443\"' in k3s_verify_agent_config_text"
+          - "'token: \"' in k3s_verify_agent_config_text"
+          - "'node-label:' in k3s_verify_agent_config_text"
+          - "'molecule=true' in k3s_verify_agent_config_text"
+        fail_msg: >-
+          Конфиг агента не содержит ожидаемых server, token и node-label.
+        quiet: true
+      vars:
+        k3s_verify_agent_config_text: "{{ k3s_verify_agent_config.content | b64decode }}"
+
+- name: Verify server
+  hosts: k3s_server
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Assert k3s server service is enabled and running
+      ansible.builtin.assert:
+        that:
+          - "'k3s.service' in ansible_facts.services"
+          - ansible_facts.services['k3s.service'].status == 'enabled'
+          - ansible_facts.services['k3s.service'].state == 'running'
+        fail_msg: >-
+          k3s.service не найден, не включён или не запущен:
+          {{ ansible_facts.services['k3s.service'] | default('unit not found') }}
+        quiet: true
+
+    - name: Stat k3s server config
+      ansible.builtin.stat:
+        path: /etc/rancher/k3s/config.yaml
+      register: k3s_verify_config_stat
+
+    # Серверный конфиг больше не содержит токен (он передаётся установщику),
+    # поэтому файл не секретный.
+    - name: Assert k3s server config permissions
+      ansible.builtin.assert:
+        that:
+          - k3s_verify_config_stat.stat.mode == '0644'
+        fail_msg: >-
+          Конфиг сервера должен быть доступен на чтение (0644), получено
+          {{ k3s_verify_config_stat.stat.mode }}.
+        quiet: true
+
+    - name: Read k3s server config
+      ansible.builtin.slurp:
+        src: /etc/rancher/k3s/config.yaml
+      register: k3s_verify_config
+      no_log: true
+
+    - name: Assert k3s server config contains expected settings
+      ansible.builtin.assert:
+        that:
+          - "'write-kubeconfig-mode: \"0644\"' in k3s_verify_config_text"
+          - "'tls-san:' in k3s_verify_config_text"
+          - "'  - \"' ~ ansible_host ~ '\"' in k3s_verify_config_text"
+          - "'node-label:' in k3s_verify_config_text"
+        fail_msg: >-
+          Конфиг сервера не содержит ожидаемых write-kubeconfig-mode, tls-san
+          и node-label.
+        quiet: true
+      vars:
+        k3s_verify_config_text: "{{ k3s_verify_config.content | b64decode }}"
+
+    # Узлы становятся Ready не мгновенно: после рестарта k3s в повторном
+    # converge проверка повторяется до пяти минут.
+    - name: Read cluster nodes with their readiness
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - get
+          - nodes
+          - -o
+          - >-
+            jsonpath={range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}
+      register: k3s_verify_nodes
+      changed_when: false
+      failed_when: false
+      until: >-
+        (k3s_verify_nodes.stdout_lines | default([]) | length) == 3
+        and (k3s_verify_nodes.stdout_lines | default([])
+             | select('search', '\sTrue$') | list | length) == 3
+      retries: 60
+      delay: 5
+
+    - name: Assert the cluster has exactly three Ready nodes
+      ansible.builtin.assert:
+        that:
+          - k3s_verify_nodes.stdout_lines | default([]) | length == 3
+          - k3s_verify_nodes.stdout_lines | select('search', '\sTrue$') | list | length == 3
+        fail_msg: >-
+          Кластер должен состоять из трёх узлов в состоянии Ready, получено:
+          {{ k3s_verify_nodes.stdout | default('') }}
+          {{ k3s_verify_nodes.stderr | default('') }}
+        quiet: true
+
+    # Имена узлов равны hostname тестовых VM (prepare.yml), поэтому кластер
+    # должен содержать ровно server, agent-1 и agent-2.
+    - name: Assert that exactly the test VM hostnames joined the cluster
+      ansible.builtin.assert:
+        that:
+          - >-
+            k3s_verify_nodes.stdout_lines
+            | map('regex_replace', '\s+.*$', '') | sort
+            == groups['k3s_test'] | sort
+        fail_msg: >-
+          В кластере не те узлы: {{ k3s_verify_nodes.stdout_lines }}.
+          Ожидались {{ groups['k3s_test'] }}.
+        quiet: true
+
+    # Внутренние адреса узлов должны совпадать с сетью vmbr0, по которой
+    # Molecule подключается к VM: это доказывает, что кластер собран в реальной
+    # сети, а не в изолированном окружении.
+    - name: Read cluster node internal addresses
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - get
+          - nodes
+          - -o
+          - >-
+            jsonpath={range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}
+      register: k3s_verify_node_addresses
+      changed_when: false
+
+    - name: Assert the server internal address is the test VM address
+      ansible.builtin.assert:
+        that:
+          - ansible_host in k3s_verify_node_addresses.stdout_lines
+        fail_msg: >-
+          Внутренние адреса узлов {{ k3s_verify_node_addresses.stdout_lines }} не
+          содержат адрес server {{ ansible_host }}: кластер не использует сеть vmbr0.
+        quiet: true
+
+    # Реальная VM проверяет kernel-зависимости k3s, которых не может проверить
+    # docker-сценарий.
+    - name: Read loaded kernel modules
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/lsmod
+      register: k3s_verify_modules
+      changed_when: false
+
+    - name: Assert that k3s kernel dependencies are loaded
+      ansible.builtin.assert:
+        that:
+          - k3s_verify_modules.stdout is search('(?m)^overlay\s')
+          - k3s_verify_modules.stdout is search('(?m)^br_netfilter\s')
+        fail_msg: >-
+          Не загружены kernel-модули overlay и br_netfilter, обязательные для k3s:
+          {{ k3s_verify_modules.stdout }}
+        quiet: true

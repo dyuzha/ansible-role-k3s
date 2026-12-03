@@ -1,0 +1,259 @@
+---
+# Подготовка тестовых VM к применению роли. VM уже созданы в create.yml.
+# Плейбук ничего не «исправляет» молча: он проверяет, что гостевая ОС готова,
+# а роль дальше получает честные ошибки, если что-то не так.
+- name: Prepare
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Wait for initial apt and dpkg activity to finish
+      ansible.builtin.shell: >-
+        while pgrep -x apt-get >/dev/null || pgrep -x dpkg >/dev/null;
+        do sleep 5; done
+      args:
+        executable: /bin/bash
+      become: true
+      changed_when: false
+      timeout: 900
+
+    - name: Assert that the test VMs run a supported OS
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == 'Debian'
+          - ansible_distribution in ['Debian', 'Ubuntu']
+          - ansible_architecture in ['x86_64', 'aarch64']
+        fail_msg: >-
+          Тестовая VM должна работать на Debian или Ubuntu, получено:
+          {{ ansible_distribution }} {{ ansible_distribution_version }}.
+        quiet: true
+
+    # DNS шаблона 9002 (ISP-серверы 188.43.239.146 и 212.109.195.93) не отвечает,
+    # из-за чего установщик k3s не может скачать get.k3s.io. Тестовые VM
+    # переводятся на OpenDNS. Шаблон конфигурации лежит в templates/ рядом со
+    # сценарием, поэтому prepare не зависит от infra/ и запускается на любой машине.
+    - name: Install systemd-resolved
+      ansible.builtin.apt:
+        name: systemd-resolved
+        state: present
+        # DNS ещё не работает, поэтому списки apt не обновляются: пакет уже
+        # есть в образе Debian 13.
+        update_cache: false
+
+    - name: Render systemd-resolved configuration
+      ansible.builtin.template:
+        src: templates/resolved.conf.j2
+        dest: /etc/systemd/resolved.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart systemd-resolved
+
+    - name: Enable and start systemd-resolved
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        enabled: true
+        state: started
+
+    # Обработчик рестарта выполняется здесь, до проверок: иначе резолвер
+    # подхватит новый resolved.conf только в конце плейбука.
+    - name: Apply systemd-resolved configuration
+      ansible.builtin.meta: flush_handlers
+
+    # cloud-init шаблона 9002 пишет /etc/resolv.conf напрямую. Без симлинка на
+    # стаб systemd-resolved клиенты (curl, get_url) читают этот файл и обходят
+    # resolved.conf, поэтому симлинк восстанавливается принудительно.
+    - name: Point resolv.conf at the systemd-resolved stub
+      ansible.builtin.file:
+        src: /run/systemd/resolve/stub-resolv.conf
+        dest: /etc/resolv.conf
+        state: link
+        force: true
+
+    # DHCP на vmbr0 отдаёт нерабочие DNS, а per-link серверы в systemd-resolved
+    # приоритетнее глобальных из resolved.conf: без этой задачи OpenDNS остались
+    # бы только резервом и запросы уходили бы на мёртвые ISP-адреса.
+    - name: Read DNS servers of the default interface
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/resolvectl
+          - dns
+          - "{{ ansible_facts.default_ipv4.interface }}"
+      register: k3s_prepare_link_dns
+      changed_when: false
+
+    - name: Point the default interface at the test resolvers
+      ansible.builtin.command:
+        argv: "{{ ['/usr/bin/resolvectl', 'dns', ansible_facts.default_ipv4.interface] + k3s_test_dns }}"
+      # Задача выполняется только при расхождении серверов линка и меняет их.
+      changed_when: true
+      when: k3s_test_dns | difference(k3s_prepare_link_dns.stdout.split()) | length > 0
+
+    - name: Flush DNS caches
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/resolvectl
+          - flush-caches
+      changed_when: false
+
+    # getent идёт тем же путём, что curl и get_url: через /etc/resolv.conf и
+    # systemd-resolved. Успешный ответ доказывает, что скачивание из роли пройдёт.
+    - name: Check that the test VM resolves get.k3s.io
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/getent
+          - hosts
+          - get.k3s.io
+      register: k3s_prepare_dns_query
+      changed_when: false
+      retries: 6
+      delay: 5
+      until: k3s_prepare_dns_query.rc == 0
+      failed_when: false
+
+    - name: Read applied DNS configuration
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/resolvectl
+          - dns
+      register: k3s_prepare_resolved_dns
+      changed_when: false
+
+    - name: Stat resolv.conf
+      ansible.builtin.stat:
+        path: /etc/resolv.conf
+      register: k3s_prepare_resolv_conf
+
+    - name: Assert that the test resolvers are applied
+      ansible.builtin.assert:
+        that:
+          - k3s_prepare_resolved_dns.stdout is search('(?m)^Global:.*208\.67\.222\.222')
+          - k3s_prepare_resolved_dns.stdout is search('(?m)^Global:.*208\.67\.220\.220')
+          - k3s_test_dns | difference(k3s_prepare_resolved_dns.stdout.split()) | length == 0
+          - k3s_prepare_resolv_conf.stat.islnk | default(false)
+          - k3s_prepare_resolv_conf.stat.lnk_target | default('') == '/run/systemd/resolve/stub-resolv.conf'
+          - k3s_prepare_dns_query.rc == 0
+        fail_msg: >-
+          Тестовые VM не переключились на OpenDNS: get.k3s.io не резолвится.
+          Проверьте /etc/systemd/resolved.conf, симлинк /etc/resolv.conf и вывод
+          resolvectl dns. Ошибка getent: {{ k3s_prepare_dns_query.stderr | default('') | trim }}
+        quiet: true
+
+    # Имя узла k3s по умолчанию равно hostname. Шаблон 9002 не задаёт
+    # уникальный hostname при клонировании, поэтому три VM получили бы одно имя
+    # узла и не смогли бы одновременно войти в кластер.
+    - name: Set a unique hostname for the test VM
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Assert that systemd is the init system
+      ansible.builtin.assert:
+        that:
+          - ansible_service_mgr == 'systemd'
+        fail_msg: "Ожидался systemd, получено: {{ ansible_service_mgr }}."
+        quiet: true
+
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Check the QEMU Guest Agent channel
+      ansible.builtin.stat:
+        path: /dev/virtio-ports/org.qemu.guest_agent.0
+      register: k3s_guest_agent_port
+
+    - name: Look up the QEMU Guest Agent package
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/dpkg-query
+          - -W
+          - -f=${Status}
+          - qemu-guest-agent
+      register: k3s_guest_agent_package
+      changed_when: false
+      failed_when: false
+
+    - name: Assert that the QEMU Guest Agent is installed in the guest
+      ansible.builtin.assert:
+        that:
+          - k3s_guest_agent_port.stat.exists
+          - k3s_guest_agent_package.rc == 0
+          - "'install ok installed' in k3s_guest_agent_package.stdout"
+        fail_msg: >-
+          В гостевой ОС нет рабочего qemu-guest-agent: адрес VM нельзя получить
+          через Guest Agent. Установите пакет в шаблоне 9002.
+        quiet: true
+
+    - name: Assert that the QEMU Guest Agent service is running
+      ansible.builtin.assert:
+        that:
+          - "'qemu-guest-agent.service' in ansible_facts.services"
+          - ansible_facts.services['qemu-guest-agent.service'].state == 'running'
+        fail_msg: qemu-guest-agent.service не запущен в гостевой ОС.
+        quiet: true
+
+    # Роль работает с become: true. Если sudo у пользователя нет, лучше упасть
+    # здесь с понятным сообщением, а не внутри роли.
+    - name: Check that become gives root on the test VM
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/id
+          - -u
+      become: true
+      register: k3s_prepare_root
+      changed_when: false
+      failed_when: false
+
+    - name: Assert that become gives root on the test VM
+      ansible.builtin.assert:
+        that:
+          - k3s_prepare_root.rc == 0
+          - k3s_prepare_root.stdout | trim == '0'
+        fail_msg: >-
+          Пользователь {{ ansible_user }} не может получить root через sudo:
+          роль требует become. Выдайте sudo в шаблоне или задайте другого
+          пользователя через MOLECULE_PROXMOX_SSH_USER.
+        quiet: true
+
+    # Установщик k3s скачивает бинарники через curl или wget.
+    - name: Check download tools used by the k3s installer
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/bin/curl
+        - /usr/bin/wget
+      register: k3s_prepare_download_tools
+
+    - name: Assert that at least one download tool is present
+      ansible.builtin.assert:
+        that:
+          - k3s_prepare_download_tools.results | selectattr('stat.exists') | list | length > 0
+        fail_msg: >-
+          В образе нет ни curl, ни wget: установщик k3s не сможет скачать бинарники.
+        quiet: true
+
+    - name: Check tools used by the role and by verify
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/bin/ss
+        - /usr/bin/pgrep
+        - /usr/bin/grep
+      register: k3s_prepare_tools
+
+    - name: Assert that required tools are present
+      ansible.builtin.assert:
+        that:
+          - k3s_prepare_tools.results | rejectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          В образе нет обязательных инструментов:
+          {{ k3s_prepare_tools.results | rejectattr('stat.exists') | map(attribute='item') | list }}.
+        quiet: true
+
+  handlers:
+    # Рестарт нужен только при изменении resolved.conf; вызывается через
+    # flush_handlers до проверок DNS.
+    - name: Restart systemd-resolved
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        enabled: true
+        state: restarted

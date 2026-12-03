@@ -1,0 +1,4 @@
+# Copy this file to molecule.auto.tfvars and set an unused VM ID range for the
+# local Proxmox test run (three IDs are used: base, base + 1, base + 2).
+# The copied file is ignored by Git.
+vm_id_base = 4040

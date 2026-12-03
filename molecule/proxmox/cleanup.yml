@@ -1,0 +1,28 @@
+---
+# Остановка k3s перед удалением VM. Плейбук не должен блокировать destroy:
+# если VM уже недоступна, шаги пропускаются и Molecule идёт дальше к destroy.yml.
+- name: Cleanup server
+  hosts: k3s_server
+  become: true
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Stop k3s server before destroying the test VM
+      ansible.builtin.systemd:
+        name: k3s
+        state: stopped
+      failed_when: false
+      when: not ansible_check_mode
+
+- name: Cleanup agents
+  hosts: k3s_agents
+  become: true
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Stop k3s agent before destroying the test VMs
+      ansible.builtin.systemd:
+        name: k3s-agent
+        state: stopped
+      failed_when: false
+      when: not ansible_check_mode

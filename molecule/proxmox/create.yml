@@ -1,0 +1,286 @@
+---
+# Создание трёх тестовых VM для сценария proxmox. Выполняется на localhost.
+#
+# Шаги: проверка окружения -> tofu init/validate/plan в изолированный plan-файл
+# -> проверка, что план содержит только создание трёх ожидаемых VM -> apply ->
+# ожидание IPv4 от QEMU Guest Agent -> запись instance config -> ожидание SSH.
+#
+# Секреты (API token, ключ) читаются только из окружения и в вывод не попадают.
+
+- name: Create
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    proxmox_tofu_dir: "{{ lookup('env', 'MOLECULE_SCENARIO_DIRECTORY') }}/tofu"
+    proxmox_tofu_bin: "{{ lookup('env', 'MOLECULE_PROXMOX_TOFU_BIN') | default('tofu', true) }}"
+    proxmox_plan_file: "{{ lookup('env', 'MOLECULE_SCENARIO_DIRECTORY') }}/tofu/molecule-proxmox.tfplan"
+    proxmox_vm_id_base: "{{ lookup('env', 'MOLECULE_PROXMOX_VM_ID_BASE') | default('4040', true) }}"
+    proxmox_vm_name_prefix: >-
+      {{ lookup('env', 'MOLECULE_PROXMOX_VM_NAME_PREFIX') | default('ansible-test-k3s', true) }}
+    proxmox_ssh_user: "{{ lookup('env', 'MOLECULE_PROXMOX_SSH_USER') | default('dyuzha', true) }}"
+    proxmox_ssh_port: "{{ lookup('env', 'MOLECULE_PROXMOX_SSH_PORT') | default('22', true) | int }}"
+    proxmox_ssh_private_key: >-
+      {{ lookup('env', 'MOLECULE_PROXMOX_SSH_PRIVATE_KEY')
+      | default(lookup('env', 'HOME') ~ '/.ssh/id_ed25519', true) | expanduser }}
+    proxmox_ssh_timeout: "{{ lookup('env', 'MOLECULE_PROXMOX_SSH_TIMEOUT') | default('300', true) | int }}"
+    proxmox_expected_resources:
+      - proxmox_virtual_environment_vm.k3s_server
+      - proxmox_virtual_environment_vm.k3s_agent_1
+      - proxmox_virtual_environment_vm.k3s_agent_2
+    proxmox_required_env:
+      - PROXMOX_VE_ENDPOINT
+      - PROXMOX_VE_API_TOKEN
+  tasks:
+    - name: Check that tofu is available
+      ansible.builtin.command:
+        argv:
+          - "{{ proxmox_tofu_bin }}"
+          - version
+      register: proxmox_tofu_version
+      changed_when: false
+      failed_when: false
+
+    - name: Fail when tofu is missing
+      ansible.builtin.fail:
+        msg: >-
+          Не найден {{ proxmox_tofu_bin }}. Установите OpenTofu и добавьте его в PATH
+          или задайте MOLECULE_PROXMOX_TOFU_BIN.
+      when: proxmox_tofu_version.rc != 0
+
+    - name: Check required environment variables
+      ansible.builtin.assert:
+        that:
+          - lookup('env', item) | length > 0
+        fail_msg: >-
+          Не задана обязательная переменная окружения {{ item }}.
+          Загрузите её, например: set -a; . ~/.config/ansible/pve.env; set +a
+        quiet: true
+      loop: "{{ proxmox_required_env }}"
+      no_log: true
+
+    - name: Check SSH private key
+      ansible.builtin.stat:
+        path: "{{ proxmox_ssh_private_key }}"
+      register: proxmox_ssh_key_stat
+      no_log: true
+
+    - name: Fail when SSH private key is missing
+      ansible.builtin.fail:
+        msg: >-
+          Не найден приватный SSH-ключ {{ proxmox_ssh_private_key }}.
+          Задайте MOLECULE_PROXMOX_SSH_PRIVATE_KEY.
+      when: not proxmox_ssh_key_stat.stat.exists
+
+    - name: Initialize OpenTofu
+      ansible.builtin.command:
+        argv:
+          - "{{ proxmox_tofu_bin }}"
+          - init
+          - -input=false
+          - -no-color
+      args:
+        chdir: "{{ proxmox_tofu_dir }}"
+      register: proxmox_tofu_init
+      changed_when: "'Terraform has been successfully initialized' in proxmox_tofu_init.stdout"
+
+    - name: Validate OpenTofu configuration
+      ansible.builtin.command:
+        argv:
+          - "{{ proxmox_tofu_bin }}"
+          - validate
+          - -no-color
+      args:
+        chdir: "{{ proxmox_tofu_dir }}"
+      register: proxmox_tofu_validate
+      changed_when: false
+
+    # План нужен заранее: он проверяется до apply и применяется повторно,
+    # чтобы применить ровно то, что было проверено.
+    - name: Plan OpenTofu changes into an isolated plan file
+      ansible.builtin.command:
+        argv:
+          - "{{ proxmox_tofu_bin }}"
+          - plan
+          - -input=false
+          - -no-color
+          - -lock-timeout=60s
+          - -out={{ proxmox_plan_file }}
+          - -var=vm_id_base={{ proxmox_vm_id_base }}
+          - -var=vm_name_prefix={{ proxmox_vm_name_prefix }}
+      args:
+        chdir: "{{ proxmox_tofu_dir }}"
+      register: proxmox_tofu_plan
+      changed_when: false
+
+    - name: Show OpenTofu plan summary
+      ansible.builtin.debug:
+        msg: "{{ proxmox_tofu_plan.stdout_lines | select('match', 'Plan:|No changes|Changes to Outputs|  # ') | list }}"
+
+    - name: Read planned resource actions
+      ansible.builtin.command:
+        argv:
+          - "{{ proxmox_tofu_bin }}"
+          - show
+          - -json
+          - "{{ proxmox_plan_file }}"
+      args:
+        chdir: "{{ proxmox_tofu_dir }}"
+      register: proxmox_tofu_plan_json
+      changed_when: false
+      no_log: true
+
+    - name: Ensure the plan only creates the expected test VMs
+      ansible.builtin.assert:
+        that:
+          - proxmox_planned_actions | sort == proxmox_expected_resources | sort
+          - proxmox_planned_actions | sort == proxmox_planned_creates | sort
+        fail_msg: >-
+          План содержит не только создание тестовых VM k3s:
+          {{ proxmox_planned_actions }}. Разрешено только действие create для
+          {{ proxmox_expected_resources }}. Apply отменён.
+        quiet: true
+      vars:
+        proxmox_plan_document: "{{ proxmox_tofu_plan_json.stdout | from_json }}"
+        proxmox_planned_actions: >-
+          {{ proxmox_plan_document.resource_changes | default([])
+             | map(attribute='address') | list }}
+        proxmox_planned_creates: >-
+          {{ proxmox_plan_document.resource_changes | default([])
+             | selectattr('change.actions', 'equalto', ['create'])
+             | map(attribute='address') | list }}
+
+    - name: Apply the verified plan
+      ansible.builtin.command:
+        argv:
+          - "{{ proxmox_tofu_bin }}"
+          - apply
+          - -input=false
+          - -no-color
+          - -lock-timeout=60s
+          - "{{ proxmox_plan_file }}"
+      args:
+        chdir: "{{ proxmox_tofu_dir }}"
+      register: proxmox_tofu_apply
+      changed_when: false
+
+    - name: Read OpenTofu outputs
+      ansible.builtin.command:
+        argv:
+          - "{{ proxmox_tofu_bin }}"
+          - output
+          - -json
+      args:
+        chdir: "{{ proxmox_tofu_dir }}"
+      register: proxmox_tofu_outputs
+      changed_when: false
+
+    # Адрес каждой VM берётся отдельно: loopback и link-local не годятся,
+    # а порядок интерфейсов от Guest Agent не гарантирован.
+    - name: Select a usable IPv4 address for every test VM
+      ansible.builtin.set_fact:
+        proxmox_node_addresses: >-
+          {{ proxmox_node_addresses | default({}) | combine({
+               item.key: proxmox_tofu_output_json.nodes.value[item.key].ipv4
+                         | default([]) | flatten | unique
+                         | reject('search', '^127\.')
+                         | reject('search', '^169\.254\.')
+                         | list | first | default('', true) }) }}
+      vars:
+        proxmox_tofu_output_json: "{{ proxmox_tofu_outputs.stdout | from_json }}"
+      loop: "{{ (proxmox_tofu_outputs.stdout | from_json).nodes.value | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Fail when the guest agent reported no usable IPv4 address
+      ansible.builtin.assert:
+        that:
+          - proxmox_node_addresses | length == 3
+          - "'' not in proxmox_node_addresses.values()"
+        fail_msg: >-
+          QEMU Guest Agent не сообщил пригодный IPv4-адрес для всех VM:
+          {{ proxmox_node_addresses }}. Проверьте, что в гостевой ОС работает
+          qemu-guest-agent.
+        quiet: true
+
+    - name: Wait for SSH on the test VMs
+      ansible.builtin.wait_for:
+        host: "{{ item.value }}"
+        port: "{{ proxmox_ssh_port }}"
+        delay: 5
+        sleep: 5
+        timeout: "{{ proxmox_ssh_timeout }}"
+      loop: "{{ proxmox_node_addresses | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    # SSH-доступ проверяется теми же опциями, с которыми работает Molecule:
+    # без интерактивных запросов, с ограниченным ConnectTimeout и без записи
+    # ключа хоста в known_hosts (только для тестовых VM).
+    - name: Check SSH login on the test VMs
+      ansible.builtin.command:
+        argv:
+          - ssh
+          - -o
+          - BatchMode=yes
+          - -o
+          - ConnectTimeout=10
+          - -o
+          - StrictHostKeyChecking=no
+          - -o
+          - UserKnownHostsFile=/dev/null
+          - -o
+          - LogLevel=ERROR
+          - -i
+          - "{{ proxmox_ssh_private_key }}"
+          - -p
+          - "{{ proxmox_ssh_port }}"
+          - "{{ proxmox_ssh_user }}@{{ item.value }}"
+          - /usr/bin/true
+      register: proxmox_ssh_probe
+      changed_when: false
+      failed_when: false
+      no_log: true
+      until: proxmox_ssh_probe.rc == 0
+      retries: "{{ (proxmox_ssh_timeout | int / 5) | int }}"
+      delay: 5
+      loop: "{{ proxmox_node_addresses | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Fail with an actionable message when SSH login does not work
+      ansible.builtin.fail:
+        msg: >-
+          Не удалось войти по SSH на одну из тестовых VM за {{ proxmox_ssh_timeout }} секунд.
+          Проверьте пользователя и ключ (MOLECULE_PROXMOX_SSH_USER,
+          MOLECULE_PROXMOX_SSH_PRIVATE_KEY) и что ключ добавлен в cloud-init
+          шаблона 9002.
+      when: proxmox_ssh_probe.results | rejectattr('rc', 'equalto', 0) | list | length > 0
+
+    - name: Compose Molecule instance configuration
+      ansible.builtin.set_fact:
+        proxmox_instance_conf: >-
+          {{ proxmox_instance_conf | default([]) + [{
+               'instance': item.name,
+               'address': proxmox_node_addresses[item.name],
+               'user': proxmox_ssh_user,
+               'port': proxmox_ssh_port,
+               'identity_file': proxmox_ssh_private_key }] }}
+      loop: "{{ molecule_yml.platforms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Write Molecule instance configuration
+      ansible.builtin.copy:
+        content: |
+          # Molecule managed
+
+          {{ proxmox_instance_conf | to_json | from_json | to_nice_yaml(indent=2) }}
+        dest: "{{ molecule_instance_config }}"
+        mode: "0600"
+
+    - name: Report created test VMs
+      ansible.builtin.debug:
+        msg: >-
+          Тестовые VM ({{ proxmox_vm_name_prefix }}-*) доступны по адресам
+          {{ proxmox_node_addresses }} под пользователем {{ proxmox_ssh_user }}.
