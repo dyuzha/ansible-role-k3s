@@ -15,6 +15,9 @@ molecule/**/__pycache__/
 vault-pass*
 .vault_pass
 
+# CI workflow secrets.yml — сканнер секретов, а не секрет; всегда под git.
+!.github/workflows/secrets.yml
+
 # OS & редакторы
 .DS_Store
 *.swp
